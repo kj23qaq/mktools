@@ -1,0 +1,33 @@
+{
+  "manifest_version": 2,
+  "name": "mktools JavaScript console capture",
+  "version": "1.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "console@mktools"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "geckoViewAddons",
+    "webRequest",
+    "https://mk48.io/*",
+    "https://*.mk48.io/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://mk48.io/*",
+        "https://1.mk48.io/*",
+        "https://2.mk48.io/*",
+        "https://3.mk48.io/*"
+      ],
+      "js": ["console.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
