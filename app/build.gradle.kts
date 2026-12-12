@@ -1,13 +1,47 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseSigningPropertiesFile = rootProject.file("signing/release-signing.properties")
+val releaseSigningProperties = Properties().apply {
+    if (releaseSigningPropertiesFile.isFile) {
+        releaseSigningPropertiesFile.inputStream().use(::load)
+    }
+}
+
+val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
+    doLast {
+        check(releaseSigningPropertiesFile.isFile) {
+            "Missing signing/release-signing.properties; release APKs must be signed."
+        }
+        val requiredProperties = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+        val missingProperties = requiredProperties.filter {
+            releaseSigningProperties.getProperty(it).isNullOrBlank()
+        }
+        check(missingProperties.isEmpty()) {
+            "Missing release signing properties: ${missingProperties.joinToString()}"
+        }
+        val keystore = rootProject.file(releaseSigningProperties.getProperty("storeFile"))
+        check(keystore.isFile) {
+            "Release keystore does not exist: ${keystore.path}"
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "validateSigningRelease") {
+        dependsOn(verifyReleaseSigning)
+    }
+}
+
 android {
     namespace = "com.mktools"
-    compileSdk = 35
+    compileSdk = 37
+    compileSdkMinor = 2
 
     buildFeatures {
         buildConfig = true
@@ -26,8 +60,19 @@ android {
         applicationId = "com.mktools"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = releaseSigningProperties.getProperty("storeFile")
+                ?.let(rootProject::file)
+            storePassword = releaseSigningProperties.getProperty("storePassword")
+            keyAlias = releaseSigningProperties.getProperty("keyAlias")
+            keyPassword = releaseSigningProperties.getProperty("keyPassword")
+            storeType = releaseSigningProperties.getProperty("storeType")
+        }
     }
 
     buildTypes {
@@ -35,6 +80,7 @@ android {
             buildConfigField("boolean", "WEBGL1_TEST", "false")
         }
         release {
+            signingConfig = signingConfigs.getByName("release")
             buildConfigField("boolean", "WEBGL1_TEST", "false")
         }
         create("webgl1") {
@@ -60,5 +106,5 @@ kotlin {
 }
 
 dependencies {
-    implementation("org.mozilla.geckoview:geckoview:140.0.20250707120347")
+    implementation("org.mozilla.geckoview:geckoview:162.0.20261204170453")
 }

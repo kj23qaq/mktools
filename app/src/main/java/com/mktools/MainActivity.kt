@@ -8,6 +8,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.text.Html
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -16,6 +17,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
@@ -26,8 +31,16 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoResult
@@ -37,12 +50,11 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.SlowScriptResponse
 import org.mozilla.geckoview.WebRequestError
-import org.mozilla.geckoview.WebExtension
-import org.mozilla.geckoview.WebExtensionController
 import java.time.Duration
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
     private lateinit var root: FrameLayout
@@ -66,27 +78,38 @@ class MainActivity : Activity() {
     private var gameLoadingStatus: TextView? = null
     private var gameLoadingPercentage: TextView? = null
     private var endGameButton: Button? = null
-    private var consoleToggleButton: TextView? = null
-    private var consolePanel: LinearLayout? = null
-    private var consoleLogContainer: LinearLayout? = null
-    private var consoleScrollView: ScrollView? = null
     private var diagnosticLogText: TextView? = null
     private var diagnosticLogScrollView: ScrollView? = null
     private var diagnosticLogCount: TextView? = null
-    private var consoleExtension: WebExtension? = null
-    private val consoleLines = ArrayDeque<String>()
     private val diagnosticLines = ArrayDeque<String>()
+    private val pressedVirtualKeys = mutableMapOf<Int, Long>()
+    private val virtualKeyRepeatTasks = mutableMapOf<Int, Runnable>()
     private var drawerView: View? = null
     private var drawerScrim: View? = null
     private var hangPromptView: View? = null
     private var pendingSlowScriptResponse: GeckoResult<SlowScriptResponse>? = null
     private var gameLoadTimeout: Runnable? = null
-    private var extensionLoadTimeout: Runnable? = null
     private var gamePageUrl: String? = null
     private var lastLoggedProgressBucket = -1
     private var hasStartedGameNavigation = false
     private var hasStartedTargetPageLoad = false
     private var isDiagnosticsVisible = false
+    private var isSettingsVisible = false
+    private var isAnnouncementVisible = false
+    private var isAgreementVisible = false
+    private var announcementHtml: String? = null
+    private var announcementError: String? = null
+    private var announcementWebView: WebView? = null
+    private var agreementButton: Button? = null
+    private var agreementDeadlineElapsedRealtime: Long? = null
+    private var agreementTimerRunnable: Runnable? = null
+    private var virtualButtonsEnabled = false
+    private var isVirtualButtonEditorVisible = false
+    private var virtualButtonConfigs = defaultVirtualButtonConfigs()
+    private var editingVirtualButtonConfigs: MutableList<VirtualButtonConfig>? = null
+    private var selectedVirtualButtonLabel: String? = null
+    private val virtualButtonEditorViews = mutableMapOf<String, TextView>()
+    private var virtualButtonEditorSizeLabel: TextView? = null
     private var gameFullscreenMode = false
     private var unresponsivePromptShown = false
     private var lastBackPressedAt = 0L
@@ -98,10 +121,20 @@ class MainActivity : Activity() {
         isDarkTheme = isNightTime()
         setTheme(if (isDarkTheme) R.style.AppTheme_Dark else R.style.AppTheme)
         super.onCreate(savedInstanceState)
+        virtualButtonsEnabled = getSharedPreferences(
+            VIRTUAL_BUTTONS_PREFERENCES,
+            MODE_PRIVATE,
+        ).getBoolean(VIRTUAL_BUTTONS_ENABLED_KEY, false)
+        virtualButtonConfigs = loadVirtualButtonConfigs()
         palette = if (isDarkTheme) ThemePalette.NIGHT else ThemePalette.DAY
         window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
         applySystemBarTheme()
-        showOptions()
+        fetchAnnouncement()
+        if (hasAcceptedCurrentAgreement()) {
+            showAnnouncement()
+        } else {
+            showAgreement()
+        }
         recordDiagnostic(
             "INFO",
             "APP",
@@ -121,6 +154,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        releaseVirtualKeys()
         themeChangeRunnable?.let(mainHandler::removeCallbacks)
         themeChangeRunnable = null
         recordDiagnostic("INFO", "LIFECYCLE", "Activity paused")
@@ -130,11 +164,9 @@ class MainActivity : Activity() {
 
     @Deprecated("Use the system back dispatcher when migrating to AndroidX Activity.")
     override fun onBackPressed() {
+        if (isAgreementVisible) return
+
         if (gameView != null) {
-            if (consolePanel?.visibility == View.VISIBLE) {
-                setConsoleVisible(false)
-                return
-            }
             if (gameFullscreenMode) {
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastBackPressedAt <= BACK_PRESS_WINDOW_MS) {
@@ -150,8 +182,18 @@ class MainActivity : Activity() {
             return
         }
 
+        if (isVirtualButtonEditorVisible) {
+            showSettings()
+            return
+        }
+
         if (isDiagnosticsVisible) {
-            showOptions()
+            showAnnouncement()
+            return
+        }
+
+        if (isSettingsVisible) {
+            showAnnouncement()
             return
         }
 
@@ -166,14 +208,22 @@ class MainActivity : Activity() {
         pendingSlowScriptResponse?.complete(SlowScriptResponse.STOP)
         pendingSlowScriptResponse = null
         releaseGameView()
+        agreementTimerRunnable?.let(mainHandler::removeCallbacks)
+        disposeAnnouncementWebView()
         recordDiagnostic("INFO", "LIFECYCLE", "Activity destroyed")
         super.onDestroy()
     }
 
     private fun showOptions(message: String? = null) {
+        disposeAnnouncementWebView()
         restoreOrientation()
         showSystemBars()
+        isAnnouncementVisible = false
+        isAgreementVisible = false
         isDiagnosticsVisible = false
+        isSettingsVisible = false
+        isVirtualButtonEditorVisible = false
+        editingVirtualButtonConfigs = null
         diagnosticLogText = null
         diagnosticLogScrollView = null
         diagnosticLogCount = null
@@ -196,15 +246,7 @@ class MainActivity : Activity() {
             setPadding(dp(16), 0, dp(20), 0)
             setBackgroundColor(palette.surface)
         }
-        val menuButton = TextView(this).apply {
-            text = "\u2630"
-            textSize = 25f
-            gravity = Gravity.CENTER
-            setTextColor(palette.text)
-            contentDescription = "打开侧边栏"
-            setOnClickListener { toggleDrawer() }
-        }
-        toolbar.addView(menuButton, LinearLayout.LayoutParams(dp(48), dp(56)))
+        toolbar.addView(createDrawerMenuButton(), LinearLayout.LayoutParams(dp(48), dp(56)))
         toolbar.addView(ImageView(this).apply {
             setImageResource(R.drawable.logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
@@ -303,6 +345,270 @@ class MainActivity : Activity() {
         ))
         setContentView(root)
         fitContentWithinSystemBars(root)
+    }
+
+    private fun showAgreement() {
+        disposeAnnouncementWebView()
+        restoreOrientation()
+        showSystemBars()
+        isAgreementVisible = true
+        isAnnouncementVisible = false
+        isDiagnosticsVisible = false
+        isSettingsVisible = false
+        drawerView = null
+        drawerScrim = null
+        if (agreementDeadlineElapsedRealtime == null) {
+            agreementDeadlineElapsedRealtime =
+                SystemClock.elapsedRealtime() + AGREEMENT_DELAY_MS
+        }
+
+        root = FrameLayout(this).apply { setBackgroundColor(palette.background) }
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.background)
+            setPadding(dp(20), dp(20), dp(20), dp(16))
+        }
+        page.addView(label("用户协议", 22f, palette.text, true), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(12) })
+        val agreementText = assets.open(USER_AGREEMENT_ASSET).bufferedReader().use { it.readText() }
+        val agreementContent = TextView(this).apply {
+            text = Html.fromHtml(markdownToHtml(agreementText), Html.FROM_HTML_MODE_COMPACT)
+            textSize = 15f
+            setTextColor(palette.text)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundColor(palette.surface)
+        }
+        val agreementScroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(agreementContent)
+        }
+        page.addView(agreementScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            0,
+            1f,
+        ))
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        val declineButton = Button(this).apply {
+            text = "拒绝"
+            isAllCaps = false
+            setOnClickListener {
+                agreementTimerRunnable?.let(mainHandler::removeCallbacks)
+                finishAffinity()
+            }
+        }
+        actions.addView(declineButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            dp(48),
+        ).apply { marginEnd = dp(8) })
+        agreementButton = Button(this).apply {
+            isAllCaps = false
+            isEnabled = false
+            setOnClickListener {
+                val deadline = agreementDeadlineElapsedRealtime ?: return@setOnClickListener
+                if (SystemClock.elapsedRealtime() < deadline) return@setOnClickListener
+                agreementTimerRunnable?.let(mainHandler::removeCallbacks)
+                getSharedPreferences(AGREEMENT_PREFERENCES, MODE_PRIVATE).edit()
+                    .putInt(AGREEMENT_ACCEPTED_VERSION_KEY, BuildConfig.VERSION_CODE)
+                    .apply()
+                agreementDeadlineElapsedRealtime = null
+                showAnnouncement()
+            }
+        }
+        actions.addView(agreementButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            dp(48),
+        ))
+        page.addView(actions)
+        root.addView(page, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        setContentView(root)
+        fitContentWithinSystemBars(root)
+        updateAgreementCountdown()
+    }
+
+    private fun updateAgreementCountdown() {
+        val deadline = agreementDeadlineElapsedRealtime ?: return
+        val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        agreementButton?.apply {
+            isEnabled = remaining == 0L
+            text = if (remaining > 0) {
+                "同意（${(remaining + 999) / 1000}秒）"
+            } else {
+                "同意"
+            }
+        }
+        agreementTimerRunnable?.let(mainHandler::removeCallbacks)
+        if (remaining > 0 && isAgreementVisible) {
+            agreementTimerRunnable = Runnable { updateAgreementCountdown() }
+            mainHandler.postDelayed(agreementTimerRunnable!!, minOf(remaining, 1_000L))
+        }
+    }
+
+    private fun hasAcceptedCurrentAgreement(): Boolean =
+        getSharedPreferences(AGREEMENT_PREFERENCES, MODE_PRIVATE)
+            .getInt(AGREEMENT_ACCEPTED_VERSION_KEY, -1) == BuildConfig.VERSION_CODE
+
+    private fun markdownToHtml(markdown: String): String = buildString {
+        append("<html><body>")
+        markdown.lineSequence().forEach { line ->
+            val escaped = line.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace(Regex("""\*\*(.+?)\*\*"""), "<b>$1</b>")
+            when {
+                line.startsWith("# ") -> append("<h1>${escaped.drop(2)}</h1>")
+                line.startsWith("## ") -> append("<h2>${escaped.drop(3)}</h2>")
+                line.startsWith("### ") -> append("<h3>${escaped.drop(4)}</h3>")
+                line.isBlank() -> append("<br>")
+                else -> append("<p>$escaped</p>")
+            }
+        }
+        append("</body></html>")
+    }
+
+    private fun fetchAnnouncement() {
+        Thread({
+            val result: Result<String> = try {
+                val connection = URL(ANNOUNCEMENT_URL).openConnection() as HttpURLConnection
+                connection.requestMethod = "GET"
+                connection.connectTimeout = ANNOUNCEMENT_TIMEOUT_MS.toInt()
+                connection.readTimeout = ANNOUNCEMENT_TIMEOUT_MS.toInt()
+                connection.useCaches = false
+                Result.success(try {
+                    val responseCode = connection.responseCode
+                    if (responseCode !in 200..299) {
+                        throw IOException("公告请求失败：HTTP $responseCode ${connection.responseMessage}")
+                    }
+                    connection.inputStream.bufferedReader().use { reader ->
+                        buildString {
+                            val buffer = CharArray(8_192)
+                            while (true) {
+                                val count = reader.read(buffer)
+                                if (count < 0) break
+                                if (length + count > MAX_ANNOUNCEMENT_SIZE) {
+                                    throw IOException("公告内容超过大小限制")
+                                }
+                                append(buffer, 0, count)
+                            }
+                        }
+                    }
+                } finally {
+                    connection.disconnect()
+                })
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            mainHandler.post {
+                result.onSuccess {
+                    announcementHtml = it
+                    announcementError = null
+                    recordDiagnostic("INFO", "ANNOUNCEMENT", "公告已加载")
+                }.onFailure {
+                    announcementHtml = null
+                    announcementError = it.message ?: "未知网络错误"
+                    recordDiagnostic("ERROR", "ANNOUNCEMENT", "无法加载公告：$announcementError")
+                }
+                if (isAnnouncementVisible && !isFinishing) showAnnouncement()
+            }
+        }, "announcement-fetch").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun showAnnouncement() {
+        disposeAnnouncementWebView()
+        restoreOrientation()
+        showSystemBars()
+        isAgreementVisible = false
+        isAnnouncementVisible = true
+        isDiagnosticsVisible = false
+        isSettingsVisible = false
+        isVirtualButtonEditorVisible = false
+        editingVirtualButtonConfigs = null
+        drawerView = null
+        drawerScrim = null
+        agreementTimerRunnable?.let(mainHandler::removeCallbacks)
+
+        root = FrameLayout(this).apply { setBackgroundColor(palette.background) }
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.background)
+        }
+        val toolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(12), 0)
+            setBackgroundColor(palette.surface)
+        }
+        toolbar.addView(createDrawerMenuButton(), LinearLayout.LayoutParams(dp(48), dp(56)))
+        toolbar.addView(label("公告", 18f, palette.text, true))
+        page.addView(toolbar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(56),
+        ))
+        announcementWebView = null
+        when {
+            announcementHtml != null -> {
+                val html = announcementHtml ?: return
+                val webView = WebView(this).apply {
+                    settings.javaScriptEnabled = false
+                    settings.domStorageEnabled = false
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    webViewClient = WebViewClient()
+                    setBackgroundColor(palette.background)
+                    loadDataWithBaseURL(
+                        ANNOUNCEMENT_URL,
+                        html,
+                        "text/html",
+                        "UTF-8",
+                        null,
+                    )
+                }
+                announcementWebView = webView
+                page.addView(webView, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f,
+                ))
+            }
+            announcementError != null -> page.addView(label(
+                "公告加载失败：$announcementError",
+                15f,
+                palette.muted,
+                false,
+            ).apply {
+                setPadding(dp(20), dp(20), dp(20), dp(20))
+            })
+            else -> page.addView(label("正在加载公告…", 15f, palette.muted, false).apply {
+                setPadding(dp(20), dp(20), dp(20), dp(20))
+            })
+        }
+        root.addView(page, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        setContentView(root)
+        fitContentWithinSystemBars(root)
+    }
+
+    private fun disposeAnnouncementWebView() {
+        announcementWebView?.apply {
+            stopLoading()
+            loadUrl("about:blank")
+            removeAllViews()
+            destroy()
+        }
+        announcementWebView = null
     }
 
     private fun buildRouteMenu() {
@@ -418,10 +724,56 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setTextColor(palette.text)
             setPadding(dp(24), 0, dp(16), 0)
-            setBackgroundColor(palette.accentDark)
-            setOnClickListener { closeDrawer() }
+            setBackgroundColor(
+                if (!isSettingsVisible && !isDiagnosticsVisible && !isAnnouncementVisible) {
+                    palette.accentDark
+                }
+                else Color.TRANSPARENT,
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                closeDrawer()
+                showOptions()
+            }
         }
         drawer.addView(launchOption, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(52),
+        ))
+        val announcementOption = TextView(this).apply {
+            text = "公告"
+            textSize = 17f
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(palette.text)
+            setPadding(dp(24), 0, dp(16), 0)
+            setBackgroundColor(if (isAnnouncementVisible) palette.accentDark else Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                closeDrawer()
+                showAnnouncement()
+            }
+        }
+        drawer.addView(announcementOption, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(52),
+        ))
+        val settingsOption = TextView(this).apply {
+            text = "设置"
+            textSize = 17f
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(palette.text)
+            setPadding(dp(24), 0, dp(16), 0)
+            setBackgroundColor(if (isSettingsVisible) palette.accentDark else Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                closeDrawer()
+                showSettings()
+            }
+        }
+        drawer.addView(settingsOption, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             dp(52),
         ))
@@ -431,6 +783,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setTextColor(palette.text)
             setPadding(dp(24), 0, dp(16), 0)
+            setBackgroundColor(if (isDiagnosticsVisible) palette.accentDark else Color.TRANSPARENT)
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -454,6 +807,99 @@ class MainActivity : Activity() {
             .setInterpolator(DecelerateInterpolator()).start()
         drawer.animate().translationX(0f).setDuration(DRAWER_ANIMATION_MS)
             .setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    private fun showSettings() {
+        disposeAnnouncementWebView()
+        isAnnouncementVisible = false
+        isAgreementVisible = false
+        isSettingsVisible = true
+        isDiagnosticsVisible = false
+        isVirtualButtonEditorVisible = false
+        editingVirtualButtonConfigs = null
+        virtualButtonEditorViews.clear()
+        virtualButtonEditorSizeLabel = null
+        showSystemBars()
+        drawerView = null
+        drawerScrim = null
+
+        root = FrameLayout(this).apply {
+            setBackgroundColor(palette.background)
+        }
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(palette.background)
+        }
+        val toolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(12), 0)
+            setBackgroundColor(palette.surface)
+        }
+        toolbar.addView(createDrawerMenuButton(), LinearLayout.LayoutParams(dp(48), dp(56)))
+        toolbar.addView(label("设置", 18f, palette.text, true))
+        page.addView(toolbar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(56),
+        ))
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+        }
+        val editVirtualButtonsButton = Button(this).apply {
+            text = "编辑"
+            isAllCaps = false
+            visibility = if (virtualButtonsEnabled) View.VISIBLE else View.GONE
+            setOnClickListener { showVirtualButtonEditor() }
+        }
+        val virtualButtonSwitch = Switch(this).apply {
+            text = "虚拟按键"
+            textSize = 16f
+            setTextColor(palette.text)
+            isChecked = virtualButtonsEnabled
+            setOnCheckedChangeListener { _, enabled ->
+                virtualButtonsEnabled = enabled
+                getSharedPreferences(VIRTUAL_BUTTONS_PREFERENCES, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(VIRTUAL_BUTTONS_ENABLED_KEY, enabled)
+                    .apply()
+                editVirtualButtonsButton.visibility =
+                    if (enabled) View.VISIBLE else View.GONE
+            }
+        }
+        body.addView(virtualButtonSwitch, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(56),
+        ))
+        body.addView(editVirtualButtonsButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(48),
+        ).apply {
+            topMargin = dp(8)
+        })
+        page.addView(body, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            0,
+            1f,
+        ))
+        root.addView(page, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        setContentView(root)
+        fitContentWithinSystemBars(root)
+    }
+
+    private fun createDrawerMenuButton(): TextView = TextView(this).apply {
+        text = "\u2630"
+        textSize = 25f
+        gravity = Gravity.CENTER
+        setTextColor(palette.text)
+        contentDescription = "打开侧边栏"
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { toggleDrawer() }
     }
 
     private fun closeDrawer() {
@@ -481,7 +927,15 @@ class MainActivity : Activity() {
     }
 
     private fun showDiagnostics() {
+        disposeAnnouncementWebView()
+        isAnnouncementVisible = false
+        isAgreementVisible = false
         isDiagnosticsVisible = true
+        isSettingsVisible = false
+        isVirtualButtonEditorVisible = false
+        editingVirtualButtonConfigs = null
+        virtualButtonEditorViews.clear()
+        virtualButtonEditorSizeLabel = null
         isRouteMenuExpanded = false
         showSystemBars()
         drawerView = null
@@ -500,16 +954,7 @@ class MainActivity : Activity() {
             setPadding(dp(8), 0, dp(8), 0)
             setBackgroundColor(palette.surface)
         }
-        val backButton = TextView(this).apply {
-            text = "‹"
-            textSize = 32f
-            gravity = Gravity.CENTER
-            setTextColor(palette.text)
-            contentDescription = "返回"
-            isClickable = true
-            setOnClickListener { showOptions() }
-        }
-        toolbar.addView(backButton, LinearLayout.LayoutParams(dp(44), dp(56)))
+        toolbar.addView(createDrawerMenuButton(), LinearLayout.LayoutParams(dp(48), dp(56)))
         diagnosticLogCount = label("日志 (${diagnosticLines.size})", 17f, palette.text, true)
         toolbar.addView(diagnosticLogCount, LinearLayout.LayoutParams(
             0,
@@ -518,7 +963,7 @@ class MainActivity : Activity() {
         ).apply {
             gravity = Gravity.CENTER_VERTICAL
         })
-        val copyButton = consoleAction("复制").apply {
+        val copyButton = diagnosticAction("复制").apply {
             setTextColor(palette.text)
             setOnClickListener { copyDiagnostics() }
         }
@@ -526,7 +971,7 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.WRAP_CONTENT,
             dp(44),
         ))
-        val clearButton = consoleAction("清空").apply {
+        val clearButton = diagnosticAction("清空").apply {
             setTextColor(palette.text)
             setOnClickListener {
                 diagnosticLines.clear()
@@ -755,8 +1200,7 @@ class MainActivity : Activity() {
                         response.complete(SlowScriptResponse.STOP)
                         pendingSlowScriptResponse = null
                     } else {
-                        val detail = "检测到长时间运行的脚本：${scriptFileName.take(CONSOLE_SOURCE_MAX_CHARS)}"
-                        appendConsoleLine("warn", detail, scriptFileName, null)
+                        val detail = "检测到长时间运行的脚本：${scriptFileName.take(300)}"
                         showUnresponsivePrompt(detail) { closeGame ->
                             pendingSlowScriptResponse = null
                             if (closeGame) {
@@ -816,15 +1260,9 @@ class MainActivity : Activity() {
                     "Load error uri=$failedUrl category=${error.category} code=${error.code} " +
                         "message=${error.message}",
                 )
-                appendConsoleLine(
-                    "error",
-                    "Navigation failed (category=${error.category}, code=${error.code})",
-                    failedUrl,
-                    null,
-                )
                 if (isGameLoading) {
                     gameLoadingStatus?.text =
-                        "页面请求失败（错误码 ${error.code}），请打开 JS 控制台查看详情"
+                        "页面请求失败（错误码 ${error.code}），请查看诊断日志"
                 }
                 return null
             }
@@ -903,14 +1341,8 @@ class MainActivity : Activity() {
                 if (success) {
                     finishGameLoading(session)
                 } else {
-                    appendConsoleLine(
-                        "error",
-                        "Page load finished unsuccessfully",
-                        gamePageUrl.orEmpty(),
-                        null,
-                    )
                     gameLoadingStatus?.text =
-                        "页面加载失败，请打开 JS 控制台查看网络错误"
+                        "页面加载失败，请查看诊断日志"
                 }
             }
         })
@@ -940,7 +1372,7 @@ class MainActivity : Activity() {
         ).apply {
             bottomMargin = dp(24)
         })
-        createGameConsoleOverlay(gameFrame)
+        createVirtualKeyOverlay(gameFrame)
 
         if (resources.configuration.smallestScreenWidthDp >= TABLET_MIN_WIDTH_DP) {
             previousOrientation = requestedOrientation
@@ -951,166 +1383,13 @@ class MainActivity : Activity() {
         setContentView(gameFrame)
         fitContentWithinSystemBars(gameFrame)
         updateGameLoading(0, "正在启动游戏内核…")
-        recordDiagnostic("INFO", "VIEW", "GeckoView attached; starting extension diagnostics")
-        if (DISABLE_ALL_WEB_EXTENSIONS_FOR_TEST) {
-            disableAllWebExtensionsAndStartNavigation(session)
-        } else if (selectedRoute == BAIDU_TEST_ROUTE_INDEX) {
-            recordDiagnostic("INFO", "EXTENSION", "Skipping diagnostics extension for Baidu test route")
-            startGameNavigation(session)
-        } else {
-            installConsoleExtension(session)
-        }
-    }
-
-    private fun disableAllWebExtensionsAndStartNavigation(session: GeckoSession) {
-        val controller = (application as MktoolsApplication).geckoRuntime.webExtensionController
-        recordDiagnostic("INFO", "EXTENSION", "Disabling all WebExtensions for compatibility test")
-        controller.list().accept({ extensions ->
-            runOnUiThread {
-                if (session !== gameSession) return@runOnUiThread
-                if (extensions == null) {
-                    recordDiagnostic("ERROR", "EXTENSION", "WebExtension list returned no result")
-                    gameLoadingStatus?.text = "无法读取 WebExtensions，请查看诊断日志"
-                    return@runOnUiThread
-                }
-                recordDiagnostic("INFO", "EXTENSION", "Found ${extensions.size} WebExtensions")
-                disableWebExtensionAtIndex(controller, extensions, 0, session)
-            }
-        }, { error ->
-            runOnUiThread {
-                if (session !== gameSession) return@runOnUiThread
-                recordDiagnostic(
-                    "ERROR",
-                    "EXTENSION",
-                    "Could not list WebExtensions: ${error?.javaClass?.simpleName}: ${error?.message}",
-                )
-                gameLoadingStatus?.text = "无法禁用 WebExtensions，请查看诊断日志"
-            }
-        })
-    }
-
-    private fun disableWebExtensionAtIndex(
-        controller: WebExtensionController,
-        extensions: List<WebExtension>,
-        index: Int,
-        session: GeckoSession,
-    ) {
-        if (session !== gameSession) return
-        if (index >= extensions.size) {
-            recordDiagnostic("INFO", "EXTENSION", "All WebExtensions disabled")
-            startGameNavigation(session)
-            return
-        }
-
-        val extension = extensions[index]
-        controller.disable(extension, WebExtensionController.EnableSource.APP).accept({
-            runOnUiThread {
-                if (session !== gameSession) return@runOnUiThread
-                recordDiagnostic("INFO", "EXTENSION", "Disabled WebExtension ${extension.id}")
-                disableWebExtensionAtIndex(controller, extensions, index + 1, session)
-            }
-        }, { error ->
-            runOnUiThread {
-                if (session !== gameSession) return@runOnUiThread
-                recordDiagnostic(
-                    "ERROR",
-                    "EXTENSION",
-                    "Could not disable WebExtension ${extension.id}: " +
-                        "${error?.javaClass?.simpleName}: ${error?.message}",
-                )
-                gameLoadingStatus?.text = "无法禁用全部 WebExtensions，请查看诊断日志"
-            }
-        })
-    }
-
-    private fun installConsoleExtension(session: GeckoSession) {
-        val runtime = (application as MktoolsApplication).geckoRuntime
-        recordDiagnostic("INFO", "EXTENSION", "Installing built-in diagnostics extension")
-        val fallback = Runnable {
-            if (session === gameSession && !hasStartedGameNavigation) {
-                recordDiagnostic(
-                    "WARN",
-                    "EXTENSION",
-                    "Extension setup exceeded ${EXTENSION_LOAD_TIMEOUT_MS}ms; starting page load without waiting",
-                )
-                startGameNavigation(session)
-            }
-        }
-        extensionLoadTimeout = fallback
-        mainHandler.postDelayed(fallback, EXTENSION_LOAD_TIMEOUT_MS)
-        runtime.webExtensionController.ensureBuiltIn(CONSOLE_EXTENSION_URI, CONSOLE_EXTENSION_ID)
-            .accept({ extension ->
-                runOnUiThread {
-                    if (session !== gameSession) return@runOnUiThread
-                    if (extension == null) {
-                        recordDiagnostic("ERROR", "EXTENSION", "Installation returned no extension")
-                        appendConsoleLine(
-                            "error",
-                            "Console capture unavailable: extension installation returned no extension",
-                            "",
-                            null,
-                        )
-                    } else {
-                        recordDiagnostic("INFO", "EXTENSION", "Built-in extension installed")
-                        consoleExtension = extension
-                        try {
-                            extension.setMessageDelegate(object : WebExtension.MessageDelegate {
-                                override fun onMessage(
-                                    nativeApp: String,
-                                    message: Any,
-                                    sender: WebExtension.MessageSender,
-                                ): GeckoResult<Any> {
-                                    if (nativeApp == CONSOLE_NATIVE_APP && message is JSONObject) {
-                                        if (sender.session != null && sender.session !== session) {
-                                            return GeckoResult.fromValue(true)
-                                        }
-                                        handleExtensionMessage(message)
-                                    }
-                                    return GeckoResult.fromValue(true)
-                                }
-                            }, CONSOLE_NATIVE_APP)
-                            recordDiagnostic("INFO", "EXTENSION", "Native message delegate attached")
-                        } catch (error: RuntimeException) {
-                            consoleExtension = null
-                            recordDiagnostic(
-                                "ERROR",
-                                "EXTENSION",
-                                "Message delegate setup failed: ${error.javaClass.simpleName}: ${error.message}",
-                            )
-                            appendConsoleLine(
-                                "error",
-                                "Console capture unavailable: ${error.message ?: "message delegate setup failed"}",
-                                "",
-                                null,
-                            )
-                        }
-                    }
-                    startGameNavigation(session)
-                }
-            }, { error ->
-                runOnUiThread {
-                    if (session !== gameSession) return@runOnUiThread
-                    recordDiagnostic(
-                        "ERROR",
-                        "EXTENSION",
-                        "Installation failed: ${error?.javaClass?.simpleName}: ${error?.message}",
-                    )
-                    appendConsoleLine(
-                        "error",
-                        "Console capture unavailable: ${error?.message ?: "extension installation failed"}",
-                        "",
-                        null,
-                    )
-                    startGameNavigation(session)
-                }
-            })
+        recordDiagnostic("INFO", "VIEW", "GeckoView attached; starting page load")
+        startGameNavigation(session)
     }
 
     private fun startGameNavigation(session: GeckoSession) {
         if (session !== gameSession || hasStartedGameNavigation) return
         hasStartedGameNavigation = true
-        extensionLoadTimeout?.let(mainHandler::removeCallbacks)
-        extensionLoadTimeout = null
         val url = ROUTE_URLS[selectedRoute]
         gamePageUrl = url
         hasStartedTargetPageLoad = false
@@ -1119,141 +1398,464 @@ class MainActivity : Activity() {
         session.loadUri(url)
     }
 
-    private fun handleExtensionMessage(message: JSONObject) {
-        when (message.optString("type")) {
-            "console" -> appendConsoleMessage(message)
-            "network" -> {
-                val event = message.optString("event", "unknown")
-                val requestId = message.optString("requestId", "-")
-                val url = message.optString("url", "(missing URL)")
-                val details = when (event) {
-                    "start" -> "START ${message.optString("method")} ${message.optString("resourceType")} $url"
-                    "complete" -> "COMPLETE status=${message.optInt("statusCode")} " +
-                        "cache=${message.optBoolean("fromCache")} $url"
-                    "error" -> "FAILED error=${message.optString("error")} $url"
-                    "redirect" -> "REDIRECT status=${message.optInt("statusCode")} " +
-                        "to=${message.optString("redirectUrl")} from=$url"
-                    "headers" -> "RESPONSE status=${message.optInt("statusCode")} " +
-                        "type=${message.optString("contentType")} $url"
-                    else -> message.toString()
+    private fun createVirtualKeyOverlay(frame: FrameLayout) {
+        if (!virtualButtonsEnabled) return
+
+        val buttons = virtualButtonConfigs.map { config ->
+            val button = createVirtualButtonView(config).apply {
+                isClickable = true
+                isFocusable = false
+                setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> pressVirtualKey(config.keyCode)
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                            releaseVirtualKey(config.keyCode)
+                    }
+                    true
                 }
-                recordDiagnostic(
-                    if (event == "error") "ERROR" else "INFO",
-                    "HTTP",
-                    "id=$requestId $details",
-                )
             }
-            "capability" -> recordDiagnostic(
-                if (message.optBoolean("supported")) "INFO" else "WARN",
-                "HTTP",
-                message.optString("message", "webRequest API availability reported"),
-            )
+            frame.addView(button, FrameLayout.LayoutParams(
+                dp(config.sizeDp),
+                dp(config.sizeDp),
+                Gravity.TOP or Gravity.LEFT,
+            ))
+            config to button
+        }
+        frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            buttons.forEach { (config, button) ->
+                positionVirtualButton(frame, button, config)
+            }
+        }
+        frame.post {
+            buttons.forEach { (config, button) ->
+                positionVirtualButton(frame, button, config)
+            }
         }
     }
 
-    private fun createGameConsoleOverlay(frame: FrameLayout) {
-        consoleLines.clear()
-        val panel = LinearLayout(this).apply {
+    private fun showVirtualButtonEditor() {
+        val configs = virtualButtonConfigs.map { it.copy() }.toMutableList()
+        editingVirtualButtonConfigs = configs
+        isVirtualButtonEditorVisible = true
+        isSettingsVisible = false
+        isDiagnosticsVisible = false
+        selectedVirtualButtonLabel = configs.firstOrNull()?.label
+        virtualButtonEditorViews.clear()
+        showSystemBars()
+
+        root = FrameLayout(this).apply { setBackgroundColor(palette.background) }
+        val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            isClickable = true
-            elevation = dp(12).toFloat()
-            background = GradientDrawable().apply {
-                setColor(Color.argb(238, 12, 16, 24))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.rgb(80, 105, 130))
-            }
+            setBackgroundColor(palette.background)
         }
-        val header = LinearLayout(this).apply {
+        val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(8), 0)
+            setPadding(dp(8), 0, dp(8), 0)
+            setBackgroundColor(palette.surface)
         }
-        header.addView(label("JavaScript 控制台", 14f, Color.WHITE, true),
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        val clearButton = consoleAction("清空").apply {
+        val cancelButton = diagnosticAction("取消").apply {
+            textSize = 15f
+            setTextColor(palette.text)
+            setOnClickListener { showSettings() }
+        }
+        toolbar.addView(cancelButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            dp(48),
+        ))
+        toolbar.addView(label("编辑虚拟按键", 17f, palette.text, true), LinearLayout.LayoutParams(
+            0,
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            1f,
+        ).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            marginStart = dp(12)
+        })
+        val saveButton = diagnosticAction("保存").apply {
+            textSize = 15f
+            setTextColor(palette.text)
             setOnClickListener {
-                consoleLines.clear()
-                consoleLogContainer?.removeAllViews()
+                virtualButtonConfigs = configs.map { it.copy() }.toMutableList()
+                saveVirtualButtonConfigs()
+                showSettings()
             }
         }
-        header.addView(clearButton, LinearLayout.LayoutParams(
+        toolbar.addView(saveButton, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
-            dp(36),
+            dp(48),
         ))
-        val closeButton = consoleAction("关闭").apply {
-            setOnClickListener { setConsoleVisible(false) }
-        }
-        header.addView(closeButton, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            dp(36),
-        ).apply {
-            marginStart = dp(6)
-        })
-        panel.addView(header, LinearLayout.LayoutParams(
+        page.addView(toolbar, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(44),
+            dp(56),
         ))
 
-        val logContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(8))
+        val preview = FrameLayout(this).apply {
+            setBackgroundColor(Color.rgb(38, 48, 62))
         }
-        consoleLogContainer = logContainer
-        val scrollView = ScrollView(this).apply {
-            isFillViewport = true
-            clipToPadding = false
-            addView(logContainer, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+        configs.forEach { config ->
+            val button = createVirtualButtonView(config).apply {
+                isClickable = true
+                setOnTouchListener(createVirtualButtonDragListener(preview, config))
+            }
+            virtualButtonEditorViews[config.label] = button
+            preview.addView(button, FrameLayout.LayoutParams(
+                dp(config.sizeDp),
+                dp(config.sizeDp),
+                Gravity.TOP or Gravity.LEFT,
             ))
         }
-        consoleScrollView = scrollView
-        panel.addView(scrollView, LinearLayout.LayoutParams(
+        preview.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            configs.forEach { config ->
+                virtualButtonEditorViews[config.label]?.let { button ->
+                    positionVirtualButton(preview, button, config)
+                }
+            }
+        }
+        page.addView(preview, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             0,
             1f,
         ))
-        consolePanel = panel
-        frame.addView(panel, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            minOf(dp(CONSOLE_PANEL_MAX_HEIGHT_DP), (resources.displayMetrics.heightPixels * 0.48f).toInt()),
-            Gravity.TOP,
-        ).apply {
-            leftMargin = dp(8)
-            rightMargin = dp(8)
-            topMargin = dp(64)
-        })
 
-        val toggle = TextView(this).apply {
-            text = "JS"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            contentDescription = "打开 JavaScript 控制台"
-            background = GradientDrawable().apply {
-                setColor(Color.argb(220, 22, 32, 46))
-                cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), Color.rgb(92, 190, 235))
-            }
-            elevation = dp(10).toFloat()
-            isClickable = true
-            isFocusable = true
-            setPadding(dp(14), 0, dp(14), 0)
-            setOnClickListener { setConsoleVisible(consolePanel?.visibility != View.VISIBLE) }
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(12))
+            setBackgroundColor(palette.surface)
         }
-        consoleToggleButton = toggle
-        frame.addView(toggle, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            dp(42),
-            Gravity.TOP or Gravity.END,
+        controls.addView(label("拖动按键调整位置；选择按键后可调整大小。", 13f, palette.muted, false))
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sizeLabel = label("", 14f, palette.text, true)
+        virtualButtonEditorSizeLabel = sizeLabel
+        fun updateEditorControls() {
+            val selected = configs.firstOrNull { it.label == selectedVirtualButtonLabel }
+            sizeLabel.text = selected?.let { "${it.label}：${it.sizeDp} dp" } ?: "选择按键调整大小"
+        }
+        val shrinkButton = editorActionButton("−").apply {
+            setOnClickListener {
+                resizeSelectedVirtualButton(configs, -VIRTUAL_BUTTON_SIZE_STEP_DP) {
+                    updateEditorControls()
+                }
+            }
+        }
+        val growButton = editorActionButton("+").apply {
+            setOnClickListener {
+                resizeSelectedVirtualButton(configs, VIRTUAL_BUTTON_SIZE_STEP_DP) {
+                    updateEditorControls()
+                }
+            }
+        }
+        actions.addView(shrinkButton)
+        actions.addView(sizeLabel, LinearLayout.LayoutParams(
+            0,
+            dp(44),
+            1f,
         ).apply {
-            topMargin = dp(12)
-            marginEnd = dp(12)
+            gravity = Gravity.CENTER
+            marginStart = dp(8)
+            marginEnd = dp(8)
         })
+        actions.addView(growButton)
+        lateinit var addButton: Button
+        addButton = editorActionButton("添加 X").apply {
+            isEnabled = configs.none { it.label == "X" }
+            setOnClickListener {
+                if (configs.none { it.label == "X" }) {
+                    val config = VirtualButtonConfig(
+                        label = "X",
+                        keyCode = KeyEvent.KEYCODE_X,
+                        xFraction = 0.5f,
+                        yFraction = 0.5f,
+                        sizeDp = DEFAULT_VIRTUAL_BUTTON_SIZE_DP,
+                    )
+                    configs.add(config)
+                    val button = createVirtualButtonView(config).apply {
+                        isClickable = true
+                        setOnTouchListener(createVirtualButtonDragListener(preview, config))
+                    }
+                    virtualButtonEditorViews[config.label] = button
+                    preview.addView(button, FrameLayout.LayoutParams(
+                        dp(config.sizeDp),
+                        dp(config.sizeDp),
+                        Gravity.TOP or Gravity.LEFT,
+                    ))
+                    selectedVirtualButtonLabel = config.label
+                    addButton.isEnabled = false
+                    updateEditorControls()
+                    preview.post { positionVirtualButton(preview, button, config) }
+                }
+            }
+        }
+        actions.addView(addButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            dp(44),
+        ).apply {
+            marginStart = dp(8)
+        })
+        controls.addView(actions, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(48),
+        ))
+        page.addView(controls, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+
+        root.addView(page, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        setContentView(root)
+        fitContentWithinSystemBars(root)
+        updateEditorControls()
     }
 
-    private fun consoleAction(text: String): TextView =
+    private fun createVirtualButtonDragListener(
+        frame: FrameLayout,
+        config: VirtualButtonConfig,
+    ): View.OnTouchListener {
+        var startRawX = 0f
+        var startRawY = 0f
+        var startLeft = 0
+        var startTop = 0
+        return View.OnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val params = view.layoutParams as FrameLayout.LayoutParams
+                    startRawX = event.rawX
+                    startRawY = event.rawY
+                    startLeft = params.leftMargin
+                    startTop = params.topMargin
+                    selectedVirtualButtonLabel = config.label
+                    updateVirtualButtonEditorSizeLabel()
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val params = view.layoutParams as FrameLayout.LayoutParams
+                    val maxLeft = (frame.width - view.width).coerceAtLeast(0)
+                    val maxTop = (frame.height - view.height).coerceAtLeast(0)
+                    val left =
+                        (startLeft + event.rawX - startRawX).roundToInt().coerceIn(0, maxLeft)
+                    val top =
+                        (startTop + event.rawY - startRawY).roundToInt().coerceIn(0, maxTop)
+                    params.leftMargin = left
+                    params.topMargin = top
+                    config.xFraction = if (maxLeft == 0) 0f else left.toFloat() / maxLeft
+                    config.yFraction = if (maxTop == 0) 0f else top.toFloat() / maxTop
+                    view.layoutParams = params
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
+                else -> true
+            }
+        }
+    }
+
+    private fun updateVirtualButtonEditorSizeLabel() {
+        val selected = editingVirtualButtonConfigs
+            ?.firstOrNull { it.label == selectedVirtualButtonLabel }
+        virtualButtonEditorSizeLabel?.text = selected?.let {
+            "${it.label}：${it.sizeDp} dp"
+        } ?: "选择按键调整大小"
+    }
+
+    private fun resizeSelectedVirtualButton(
+        configs: List<VirtualButtonConfig>,
+        deltaDp: Int,
+        onResize: () -> Unit,
+    ) {
+        val config = configs.firstOrNull { it.label == selectedVirtualButtonLabel } ?: return
+        config.sizeDp = (config.sizeDp + deltaDp).coerceIn(
+            MIN_VIRTUAL_BUTTON_SIZE_DP,
+            MAX_VIRTUAL_BUTTON_SIZE_DP,
+        )
+        virtualButtonEditorViews[config.label]?.let { button ->
+            button.layoutParams = (button.layoutParams as FrameLayout.LayoutParams).apply {
+                width = dp(config.sizeDp)
+                height = dp(config.sizeDp)
+            }
+            val parent = button.parent as? FrameLayout
+            if (parent != null) {
+                button.post { positionVirtualButton(parent, button, config) }
+            }
+        }
+        onResize()
+    }
+
+    private fun positionVirtualButton(
+        frame: FrameLayout,
+        button: View,
+        config: VirtualButtonConfig,
+    ) {
+        val params = button.layoutParams as? FrameLayout.LayoutParams ?: return
+        val maxLeft = (frame.width - button.width).coerceAtLeast(0)
+        val maxTop = (frame.height - button.height).coerceAtLeast(0)
+        params.leftMargin = (config.xFraction.coerceIn(0f, 1f) * maxLeft).roundToInt()
+        params.topMargin = (config.yFraction.coerceIn(0f, 1f) * maxTop).roundToInt()
+        button.layoutParams = params
+    }
+
+    private fun createVirtualButtonView(config: VirtualButtonConfig): TextView =
+        TextView(this).apply {
+            text = config.label
+            textSize = 22f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            contentDescription = when (config.keyCode) {
+                KeyEvent.KEYCODE_SPACE -> "长按空格键：开火"
+                KeyEvent.KEYCODE_C -> "长按 C 键：吐出经验"
+                else -> "长按 ${config.label} 键"
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.argb(170, 22, 32, 46))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.rgb(92, 190, 235))
+            }
+            elevation = dp(8).toFloat()
+        }
+
+    private fun defaultVirtualButtonConfigs() = mutableListOf(
+        VirtualButtonConfig("C", KeyEvent.KEYCODE_C, 0.04f, 0.42f, DEFAULT_VIRTUAL_BUTTON_SIZE_DP),
+        VirtualButtonConfig("空格", KeyEvent.KEYCODE_SPACE, 0.92f, 0.42f, DEFAULT_VIRTUAL_BUTTON_SIZE_DP),
+    )
+
+    private fun loadVirtualButtonConfigs(): MutableList<VirtualButtonConfig> {
+        val encoded = getSharedPreferences(VIRTUAL_BUTTONS_PREFERENCES, MODE_PRIVATE)
+            .getString(VIRTUAL_BUTTON_CONFIGS_KEY, null)
+            ?: return defaultVirtualButtonConfigs()
+        return try {
+            val json = JSONArray(encoded)
+            val loaded = mutableListOf<VirtualButtonConfig>()
+            for (index in 0 until json.length()) {
+                val item = json.getJSONObject(index)
+                val label = item.getString("label")
+                val keyCode = when (label) {
+                    "C" -> KeyEvent.KEYCODE_C
+                    "空格" -> KeyEvent.KEYCODE_SPACE
+                    "X" -> KeyEvent.KEYCODE_X
+                    else -> continue
+                }
+                loaded.add(VirtualButtonConfig(
+                    label = label,
+                    keyCode = keyCode,
+                    xFraction = item.getDouble("x").toFloat().coerceIn(0f, 1f),
+                    yFraction = item.getDouble("y").toFloat().coerceIn(0f, 1f),
+                    sizeDp = item.getInt("size").coerceIn(
+                        MIN_VIRTUAL_BUTTON_SIZE_DP,
+                        MAX_VIRTUAL_BUTTON_SIZE_DP,
+                    ),
+                ))
+            }
+            if (loaded.isEmpty()) defaultVirtualButtonConfigs() else loaded
+        } catch (error: JSONException) {
+            recordDiagnostic("ERROR", "VIRTUAL_KEYS", "Invalid saved button layout: ${error.message}")
+            defaultVirtualButtonConfigs()
+        }
+    }
+
+    private fun saveVirtualButtonConfigs() {
+        val json = JSONArray()
+        virtualButtonConfigs.forEach { config ->
+            json.put(JSONObject()
+                .put("label", config.label)
+                .put("x", config.xFraction)
+                .put("y", config.yFraction)
+                .put("size", config.sizeDp))
+        }
+        getSharedPreferences(VIRTUAL_BUTTONS_PREFERENCES, MODE_PRIVATE)
+            .edit()
+            .putString(VIRTUAL_BUTTON_CONFIGS_KEY, json.toString())
+            .apply()
+    }
+
+    private fun editorActionButton(text: String): Button = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        minWidth = dp(44)
+        setTextColor(palette.text)
+    }
+
+    private data class VirtualButtonConfig(
+        val label: String,
+        val keyCode: Int,
+        var xFraction: Float,
+        var yFraction: Float,
+        var sizeDp: Int,
+    )
+
+    private fun pressVirtualKey(keyCode: Int) {
+        if (keyCode in pressedVirtualKeys) return
+        val downTime = SystemClock.uptimeMillis()
+        pressedVirtualKeys[keyCode] = downTime
+        gameView?.let { view ->
+            view.requestFocus()
+            view.dispatchKeyEvent(createVirtualKeyEvent(
+                KeyEvent.ACTION_DOWN,
+                keyCode,
+                downTime,
+                downTime,
+            ))
+        }
+        scheduleVirtualKeyRepeat(keyCode, downTime, 1)
+    }
+
+    private fun releaseVirtualKey(keyCode: Int) {
+        val downTime = pressedVirtualKeys.remove(keyCode) ?: return
+        virtualKeyRepeatTasks.remove(keyCode)?.let(mainHandler::removeCallbacks)
+        gameView?.dispatchKeyEvent(createVirtualKeyEvent(
+            KeyEvent.ACTION_UP,
+            keyCode,
+            downTime,
+            SystemClock.uptimeMillis(),
+        ))
+    }
+
+    private fun releaseVirtualKeys() {
+        pressedVirtualKeys.keys.toList().forEach(::releaseVirtualKey)
+    }
+
+    private fun scheduleVirtualKeyRepeat(keyCode: Int, downTime: Long, repeatCount: Int) {
+        val task = Runnable {
+            if (pressedVirtualKeys[keyCode] != downTime) return@Runnable
+            gameView?.dispatchKeyEvent(createVirtualKeyEvent(
+                KeyEvent.ACTION_DOWN,
+                keyCode,
+                downTime,
+                SystemClock.uptimeMillis(),
+                repeatCount,
+            ))
+            scheduleVirtualKeyRepeat(keyCode, downTime, repeatCount + 1)
+        }
+        virtualKeyRepeatTasks[keyCode] = task
+        mainHandler.postDelayed(
+            task,
+            if (repeatCount == 1) VIRTUAL_KEY_REPEAT_DELAY_MS else VIRTUAL_KEY_REPEAT_INTERVAL_MS,
+        )
+    }
+
+    private fun createVirtualKeyEvent(
+        action: Int,
+        keyCode: Int,
+        downTime: Long,
+        eventTime: Long,
+        repeatCount: Int = 0,
+    ) = KeyEvent(
+        downTime,
+        eventTime,
+        action,
+        keyCode,
+        repeatCount,
+        0,
+        KeyCharacterMap.VIRTUAL_KEYBOARD,
+        0,
+        KeyEvent.FLAG_SOFT_KEYBOARD or
+            if (repeatCount == 1) KeyEvent.FLAG_LONG_PRESS else 0,
+        InputDevice.SOURCE_KEYBOARD,
+    )
+
+    private fun diagnosticAction(text: String): TextView =
         TextView(this).apply {
             this.text = text
             textSize = 12f
@@ -1263,62 +1865,6 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
         }
-
-    private fun setConsoleVisible(visible: Boolean) {
-        consolePanel?.visibility = if (visible) View.VISIBLE else View.GONE
-        consoleToggleButton?.contentDescription =
-            if (visible) "关闭 JavaScript 控制台" else "打开 JavaScript 控制台"
-    }
-
-    private fun appendConsoleMessage(message: JSONObject) {
-        val level = message.optString("level", "log")
-            .takeIf { it in CONSOLE_LEVELS }
-            ?: "log"
-        val text = message.optString("message", "(no message)").take(CONSOLE_MESSAGE_MAX_CHARS)
-        val source = message.optString("source").take(CONSOLE_SOURCE_MAX_CHARS)
-        val line = message.optInt("line", 0).takeIf { it > 0 }
-        val capability = try {
-            JSONObject(text).takeIf { it.optString("type") == "browser-capabilities" }
-        } catch (_: org.json.JSONException) {
-            null
-        }
-        if (capability != null) {
-            recordDiagnostic("INFO", "CAPABILITY", capability.toString())
-        }
-        appendConsoleLine(level, text, source, line)
-    }
-
-    private fun appendConsoleLine(level: String, text: String, source: String, line: Int?) {
-        val time = LocalTime.now().format(CONSOLE_TIME_FORMAT)
-        val location = if (source.isNotBlank()) {
-            "$source${line?.let { ":$it" }.orEmpty()} "
-        } else {
-            ""
-        }
-        val formatted = "$time [$level] $location$text"
-        consoleLines.addLast(formatted)
-        recordDiagnostic(level.uppercase(), "JS", "$location$text")
-        if (consoleLines.size > CONSOLE_MAX_LINES) {
-            consoleLines.removeFirst()
-            consoleLogContainer?.takeIf { it.childCount > 0 }?.removeViewAt(0)
-        }
-        val color = when (level) {
-            "error", "assert" -> Color.rgb(255, 125, 125)
-            "warn", "warning" -> Color.rgb(255, 211, 112)
-            "info" -> Color.rgb(126, 201, 255)
-            else -> Color.rgb(225, 232, 240)
-        }
-        val row = TextView(this).apply {
-            this.text = formatted
-            textSize = 11f
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(color)
-            setTextIsSelectable(true)
-            setPadding(0, dp(3), 0, dp(3))
-        }
-        consoleLogContainer?.addView(row)
-        consoleScrollView?.post { consoleScrollView?.fullScroll(View.FOCUS_DOWN) }
-    }
 
     private fun createGameLoadingView(): View {
         val content = LinearLayout(this).apply {
@@ -1428,20 +1974,12 @@ class MainActivity : Activity() {
 
     private fun releaseGameView() {
         recordDiagnostic("INFO", "SESSION", "Releasing GeckoView and session")
+        releaseVirtualKeys()
         cancelGameLoadTimeout()
-        extensionLoadTimeout?.let(mainHandler::removeCallbacks)
-        extensionLoadTimeout = null
         hasStartedGameNavigation = false
         lastLoggedProgressBucket = -1
         pendingSlowScriptResponse?.complete(SlowScriptResponse.STOP)
         pendingSlowScriptResponse = null
-        consoleExtension?.setMessageDelegate(null, CONSOLE_NATIVE_APP)
-        consoleExtension = null
-        consoleToggleButton = null
-        consolePanel = null
-        consoleLogContainer = null
-        consoleScrollView = null
-        consoleLines.clear()
         hangPromptView = null
         gameLoadingView?.animate()?.cancel()
         gameLoadingView = null
@@ -1471,7 +2009,6 @@ class MainActivity : Activity() {
             if (session === gameSession && gameView != null && pendingSlowScriptResponse == null) {
                 val detail = "页面 30 秒仍未完成加载，可能是网络请求或游戏资源初始化卡住"
                 recordDiagnostic("ERROR", "TIMEOUT", "$detail; url=${gamePageUrl.orEmpty()}")
-                appendConsoleLine("error", detail, gamePageUrl.orEmpty(), null)
                 showUnresponsivePrompt(detail) { closeGame ->
                     if (closeGame) endGame()
                 }
@@ -1631,7 +2168,11 @@ class MainActivity : Activity() {
         applySystemBarTheme()
 
         if (gameView == null && !isDiagnosticsVisible) {
-            showOptions()
+            when {
+                isAgreementVisible -> showAgreement()
+                isAnnouncementVisible -> showAnnouncement()
+                else -> showOptions()
+            }
         } else if (isGameLoading) {
             gameLoadingView?.setBackgroundColor(palette.background)
             gameLoadingTitle?.setTextColor(palette.text)
@@ -1707,20 +2248,30 @@ class MainActivity : Activity() {
             "https://www.baidu.com/",
         )
         private const val BAIDU_TEST_ROUTE_INDEX = 3
-        private const val DISABLE_ALL_WEB_EXTENSIONS_FOR_TEST = true
+        private const val AGREEMENT_PREFERENCES = "user_agreement"
+        private const val AGREEMENT_ACCEPTED_VERSION_KEY = "accepted_version_code"
+        private const val USER_AGREEMENT_ASSET = "user-agreement.md"
+        private const val AGREEMENT_DELAY_MS = 5_000L
+        private const val ANNOUNCEMENT_URL = "https://kj23qaq.github.io/mktoolsat/gg1.html"
+        private const val ANNOUNCEMENT_TIMEOUT_MS = 15_000L
+        private const val MAX_ANNOUNCEMENT_SIZE = 512 * 1024
+        private const val VIRTUAL_BUTTONS_PREFERENCES = "virtual_buttons"
+        private const val VIRTUAL_BUTTONS_ENABLED_KEY = "enabled"
+        private const val VIRTUAL_BUTTON_CONFIGS_KEY = "configs"
+        private const val DEFAULT_VIRTUAL_BUTTON_SIZE_DP = 64
+        private const val MIN_VIRTUAL_BUTTON_SIZE_DP = 40
+        private const val MAX_VIRTUAL_BUTTON_SIZE_DP = 128
+        private const val VIRTUAL_BUTTON_SIZE_STEP_DP = 8
+        private const val VIRTUAL_KEY_REPEAT_DELAY_MS = 500L
+        private const val VIRTUAL_KEY_REPEAT_INTERVAL_MS = 50L
         private const val TABLET_MIN_WIDTH_DP = 600
         private const val DRAWER_WIDTH_DP = 280
         private const val PROMPT_WIDTH_DP = 360
         private const val PROMPT_CORNER_RADIUS_DP = 10
-        private const val CONSOLE_PANEL_MAX_HEIGHT_DP = 360
-        private const val CONSOLE_MAX_LINES = 250
         private const val DIAGNOSTIC_MAX_LINES = 5_000
-        private const val CONSOLE_MESSAGE_MAX_CHARS = 4_000
-        private const val CONSOLE_SOURCE_MAX_CHARS = 300
         private const val NIGHT_THEME_START_HOUR = 18
         private const val DAY_THEME_START_HOUR = 6
         private const val BACK_PRESS_WINDOW_MS = 2_000L
-        private const val EXTENSION_LOAD_TIMEOUT_MS = 2_500L
         private const val WEBGL_PREFERENCE_TIMEOUT_MS = 10_000L
         private const val GAME_LOAD_TIMEOUT_MS = 30_000L
         private const val PROGRESS_LOG_STEP = 10
@@ -1729,16 +2280,8 @@ class MainActivity : Activity() {
         private const val DRAWER_ANIMATION_MS = 260L
         private const val PROMPT_IN_ANIMATION_MS = 360L
         private const val PROMPT_OUT_ANIMATION_MS = 420L
-        private const val CONSOLE_EXTENSION_URI =
-            "resource://android/assets/web_extensions/console/"
-        private const val CONSOLE_EXTENSION_ID = "console@mktools"
-        private const val CONSOLE_NATIVE_APP = "com.mktools.console"
-        private val CONSOLE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
         private val DIAGNOSTIC_TIME_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
-        private val CONSOLE_LEVELS = setOf(
-            "log", "info", "warn", "error", "debug", "trace", "dir", "assert",
-        )
     }
 
     private data class ThemePalette(

@@ -1,21 +1,61 @@
 # mktools
 
-## 构建 APK
+**mktools** 是一款面向 Android 的 Mk48 海战游戏工具箱，使用内置 GeckoView 浏览器打开游戏页面，并提供线路切换和虚拟按键等辅助功能。
 
-需要安装 JDK 17 或更高版本，以及 Android SDK（包含 Android 15 / API 35）。确保 `ANDROID_HOME` 指向 Android SDK 目录；也可以在 `local.properties` 中设置 `sdk.dir`。
+> 本项目为独立工具，与 Mk48 及相关网站没有隶属或官方合作关系。游戏网页由第三方提供，其可用性、内容和规则以相应网站为准。
 
-在项目根目录运行：
+## 功能
+
+- **游戏线路**：从应用内选择游戏访问线路。
+- **虚拟按键**：启用并编辑屏幕按键，可调整位置和尺寸。
+- **应用公告**：启动时获取公告，并可通过侧边菜单再次查看。
+- **用户协议**：首次使用或应用版本更新后显示协议；同意按钮在等待 5 秒后启用，拒绝将退出应用。
+- **运行日志**：查看、复制和清除应用运行诊断信息。
+
+## 环境要求
+
+| 项目 | 要求 |
+| --- | --- |
+| Android | 8.0（API 26）及以上 |
+| JDK | 17 及以上 |
+| Android SDK | API 37.2 |
+
+应用需要网络连接以访问游戏网页和获取公告。
+
+## 构建
+
+在仓库根目录执行：
 
 ```bash
 ./gradlew assembleDebug
 ```
 
-Windows 上运行：
+Windows 环境可使用：
 
 ```bat
 gradlew.bat assembleDebug
 ```
 
-构建成功后，按 ABI 拆分的 Debug APK 位于 `app/build/outputs/apk/debug/`，包括 `arm64-v8a`、`armeabi-v7a`、`x86` 和 `x86_64` 版本。Debug APK 使用调试签名，适合测试和安装验证。
+Debug APK 输出至 `app/build/outputs/apk/debug/`，按 ABI 分为 `arm64-v8a`、`armeabi-v7a`、`x86` 和 `x86_64`。Debug 构建使用调试签名，适合开发和测试。
 
-如需构建 Release 版本，运行 `./gradlew assembleRelease`（Windows 使用 `gradlew.bat assembleRelease`）。当前项目没有配置 Release 签名，因此生成的 Release APK 未签名，正式分发前需要配置签名。
+构建 Release 版本：
+
+```bash
+./gradlew assembleRelease
+```
+
+Release APK 使用本地 Release 签名密钥。密钥及密码配置保存在被 Git 忽略的 `signing/` 目录中，不会随仓库提交。请妥善备份该目录并限制访问；密钥丢失后将无法为同一应用签署后续更新。
+
+## 技术栈
+
+- Kotlin
+- Android Gradle Plugin
+- Mozilla GeckoView
+
+## 项目结构
+
+```text
+app/       Android 应用源码、资源及构建配置
+docs/      项目文档
+gradle/    Gradle Wrapper 配置
+```
